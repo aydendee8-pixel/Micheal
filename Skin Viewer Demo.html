@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skin Viewer Demo</title>
+<meta name="claude:search" content="A 3D skin viewer demo for blocky game characters. Load a skin PNG, then drag to spin the model, zoom, toggle the outer layer and play a walk animation.">
+<style>
+html,body{margin:0;height:100%;background:#1b2230;color:#eef;font:14px system-ui,sans-serif;overflow:hidden}
+canvas#view{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+.bar{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:12px}
+button,select,label.btn{font:inherit;color:#eef;background:#34415c;border:0;border-radius:6px;padding:9px 13px;cursor:pointer}
+label.btn{background:#2f8f5b}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+#msg{position:fixed;top:0;left:0;right:0;text-align:center;padding:12px;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="msg">Load your skin PNG. Drag to spin, scroll or pinch to zoom.</div>
+<div class="bar">
+  <label class="btn">Load skin<input type="file" id="file" accept="image/png"></label>
+  <select id="arms" aria-label="Arm width"><option value="4">Wide arms</option><option value="3">Slim arms</option></select>
+  <button id="layer">Outer layer: on</button>
+  <button id="walk">Walk: off</button>
+  <button id="spin">Auto spin: off</button>
+  <button id="reset">Reset view</button>
+</div>
+<script>
+const $=id=>document.getElementById(id), cv=$('view');
+const gl=cv.getContext('webgl',{preserveDrawingBuffer:true});
+if(!gl){$('msg').textContent='This browser has WebGL turned off, so the model cannot be drawn.';throw 0}
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);return o}
+const pr=gl.createProgram();
+gl.attachShader(pr,sh(gl.VERTEX_SHADER,`attribute vec3 p;attribute vec2 t;attribute float l;uniform mat4 m;varying vec2 v;varying float s;
+void main(){v=t;s=l;gl_Position=m*vec4(p,1.);}`));
+gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,`precision mediump float;uniform sampler2D x;uniform float o;varying vec2 v;varying float s;
+void main(){vec4 c=texture2D(x,v);if(o>.5&&c.a<.5)discard;gl_FragColor=vec4(c.rgb*s,1.);}`));
+gl.linkProgram(pr);gl.useProgram(pr);
+const A=n=>{const a=gl.getAttribLocation(pr,n);gl.enableVertexAttribArray(a);return a};
+const aP=A('p'),aT=A('t'),aL=A('l'),uM=gl.getUniformLocation(pr,'m'),uO=gl.getUniformLocation(pr,'o');
+const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.vertexAttribPointer(aP,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(aT,2,gl.FLOAT,false,24,12);gl.vertexAttribPointer(aL,1,gl.FLOAT,false,24,20);
+gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+for(const [k,val] of [['MIN_FILTER','NEAREST'],['MAG_FILTER','NEAREST'],['WRAP_S','CLAMP_TO_EDGE'],['WRAP_T','CLAMP_TO_EDGE']])
+  gl.texParameteri(gl.TEXTURE_2D,gl['TEXTURE_'+k],gl[val]);
+
+let arm=4, legacy=false, texH=64, outer=true, walking=false, spinning=false;
+let yaw=.5, pitch=.15, zoom=1, phase=0;
+
+// Build one box. (u,v) is the box's corner in the skin file, w,h,d its pixel size.
+function box(cx,cy,cz,w,h,d,u,v,grow,mirror){
+  const x0=cx-w/2-grow,x1=cx+w/2+grow,y0=cy-h/2-grow,y1=cy+h/2+grow,z0=cz-d/2-grow,z1=cz+d/2+grow;
+  let right=[u,v+d,d,h], left=[u+d+w,v+d,d,h];
+  if(mirror)[right,left]=[left,right];
+  const faces=[
+    [[[x0,y1,z1],[x1,y1,z1],[x1,y0,z1],[x0,y0,z1]],[u+d,v+d,w,h],.95],
+    [[[x1,y1,z0],[x0,y1,z0],[x0,y0,z0],[x1,y0,z0]],[u+2*d+w,v+d,w,h],.75],
+    [[[x0,y1,z0],[x0,y1,z1],[x0,y0,z1],[x0,y0,z0]],right,.82],
+    [[[x1,y1,z1],[x1,y1,z0],[x1,y0,z0],[x1,y0,z1]],left,.82],
+    [[[x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]],[u+d,v,w,d],1],
+    [[[x0,y0,z1],[x1,y0,z1],[x1,y0,z0],[x0,y0,z0]],[u+d+w,v,w,d],.6]];
+  const out=[];
+  for(const [c,[a,b,fw,fh],light] of faces){
+    let l=a/64,r=(a+fw)/64; if(mirror)[l,r]=[r,l];
+    const t=b/texH,bt=(b+fh)/texH, uv=[[l,t],[r,t],[r,bt],[l,bt]];
+    for(const i of [0,1,2,0,2,3])out.push(...c[i],...uv[i],light);
+  }
+  return out;
+}
+// name, centre, size, skin position, outer position, pivot height, swing direction
+function parts(){
+  const ax=4+arm/2, L=legacy;
+  return [
+    {c:[0,12,0],s:[8,8,8],uv:[0,0],ov:[32,0]},
+    {c:[0,2,0],s:[8,12,4],uv:[16,16],ov:L?null:[16,32]},
+    {c:[-ax,2,0],s:[arm,12,4],uv:[40,16],ov:L?null:[40,32],py:6,sw:1},
+    {c:[ax,2,0],s:[arm,12,4],uv:L?[40,16]:[32,48],ov:L?null:[48,48],py:6,sw:-1,m:L},
+    {c:[-2,-10,0],s:[4,12,4],uv:[0,16],ov:L?null:[0,32],py:-4,sw:-1},
+    {c:[2,-10,0],s:[4,12,4],uv:L?[0,16]:[16,48],ov:L?null:[0,48],py:-4,sw:1,m:L}];
+}
+const mul=(a,b)=>{const r=new Array(16).fill(0);for(let c=0;c<4;c++)for(let w=0;w<4;w++)for(let k=0;k<4;k++)r[c*4+w]+=a[k*4+w]*b[c*4+k];return r};
+const tr=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+const rx=a=>[1,0,0,0,0,Math.cos(a),Math.sin(a),0,0,-Math.sin(a),Math.cos(a),0,0,0,0,1];
+const ry=a=>[Math.cos(a),0,-Math.sin(a),0,0,1,0,0,Math.sin(a),0,Math.cos(a),0,0,0,0,1];
+
+function draw(){
+  const W=cv.clientWidth*devicePixelRatio|0,H=cv.clientHeight*devicePixelRatio|0;
+  if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+  gl.viewport(0,0,W,H);gl.enable(gl.DEPTH_TEST);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const asp=W/H, f=1/Math.tan(.35), n=1, far=500;
+  const proj=[f/asp,0,0,0,0,f,0,0,0,0,(far+n)/(n-far),-1,0,0,2*far*n/(n-far),0];
+  const dist=Math.max(62,38/asp)/zoom;
+  const view=mul(proj,mul(tr(0,0,-dist),mul(rx(pitch),ry(yaw))));
+  for(const p of parts()){
+    let m=view;
+    if(p.sw&&walking){const a=Math.sin(phase)*.7*p.sw;m=mul(view,mul(tr(0,p.py,0),mul(rx(a),tr(0,-p.py,0))))}
+    gl.uniformMatrix4fv(uM,false,m);
+    const put=(uv,grow,isOuter)=>{
+      const d=box(...p.c,...p.s,...uv,grow,p.m);
+      gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(d),gl.STREAM_DRAW);
+      gl.uniform1f(uO,isOuter?1:0);gl.drawArrays(gl.TRIANGLES,0,36);
+    };
+    put(p.uv,0,false);
+    if(outer&&p.ov)put(p.ov,p.uv[0]===0&&p.uv[1]===0?.5:.25,true);
+  }
+}
+let last=0;
+function loop(t){const dt=Math.min(.05,(t-last)/1000);last=t;
+  if(walking)phase+=dt*6; if(spinning)yaw+=dt*.9; draw();requestAnimationFrame(loop)}
+
+function useSkin(img){
+  const c=document.createElement('canvas');c.width=img.width;c.height=img.height;
+  const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(img,0,0);
+  legacy=img.height*2===img.width; texH=legacy?32:64;
+  const k=img.width/64;
+  if(legacy){ // old skins often fill the unused hat area with a solid colour
+    const d=g.getImageData(32*k,0,32*k,16*k);let solid=true;
+    for(let i=3;i<d.data.length;i+=4)if(d.data[i]<128){solid=false;break}
+    if(solid)g.clearRect(32*k,0,32*k,16*k);
+  }
+  arm=(!legacy&&g.getImageData(54*k,20*k,1,1).data[3]===0)?3:4;
+  $('arms').value=arm;
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,c);
+}
+// Placeholder test character, painted here so there is something to see before loading
+function placeholder(){
+  const c=document.createElement('canvas');c.width=c.height=64;const g=c.getContext('2d');
+  const paint=(u,v,w,h,d,col)=>{g.fillStyle=col;g.fillRect(u+d,v,w*2,d);g.fillRect(u,v+d,2*(w+d),h)};
+  paint(0,0,8,8,8,'#c98e6a');paint(16,16,8,12,4,'#7a4fb5');
+  paint(40,16,4,12,4,'#e2a53a');paint(32,48,4,12,4,'#3aa7a0');
+  paint(0,16,4,12,4,'#33415e');paint(16,48,4,12,4,'#4b5d85');
+  g.fillStyle='#3b2618';g.fillRect(8,0,8,8);g.fillRect(0,8,32,2);g.fillRect(24,10,8,4);
+  g.fillStyle='#fff';g.fillRect(9,11,2,2);g.fillRect(13,11,2,2);
+  g.fillStyle='#222';g.fillRect(10,11,1,2);g.fillRect(13,11,1,2);g.fillRect(11,14,2,1);
+  useSkin(c);
+}
+$('file').onchange=e=>{
+  const file=e.target.files[0];if(!file)return;
+  const url=URL.createObjectURL(file),img=new Image();
+  img.onload=()=>{URL.revokeObjectURL(url);
+    const ok=img.width%64===0&&(img.height===img.width||img.height*2===img.width);
+    if(!ok){$('msg').textContent=`That image is ${img.width}×${img.height}. A skin file is usually 64×64 (or 64×32).`;return}
+    useSkin(img);$('msg').textContent=`Loaded ${file.name}. Drag to spin, scroll or pinch to zoom.`};
+  img.onerror=()=>{URL.revokeObjectURL(url);$('msg').textContent='Could not read that file. Pick the skin PNG.'};
+  img.src=url;e.target.value='';
+};
+const toggle=(id,label,get,set)=>$(id).onclick=()=>{set(!get());$(id).textContent=label+': '+(get()?'on':'off')};
+toggle('layer','Outer layer',()=>outer,v=>outer=v);
+toggle('walk','Walk',()=>walking,v=>walking=v);
+toggle('spin','Auto spin',()=>spinning,v=>spinning=v);
+$('arms').onchange=e=>arm=+e.target.value;
+$('reset').onclick=()=>{yaw=.5;pitch=.15;zoom=1};
+const clampZ=z=>Math.min(3,Math.max(.5,z)), pts=new Map();
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY])};
+cv.onpointerup=cv.onpointercancel=e=>pts.delete(e.pointerId);
+cv.onpointermove=e=>{const old=pts.get(e.pointerId);if(!old)return;
+  const gap=()=>{const [a,b]=[...pts.values()];return Math.hypot(a[0]-b[0],a[1]-b[1])};
+  const before=pts.size===2?gap():0;
+  pts.set(e.pointerId,[e.clientX,e.clientY]);
+  if(pts.size===2&&before)zoom=clampZ(zoom*gap()/before);
+  else{yaw+=(e.clientX-old[0])*.01;pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-old[1])*.01))}};
+cv.addEventListener('wheel',e=>{e.preventDefault();zoom=clampZ(zoom*Math.exp(-e.deltaY*.001))},{passive:false});
+placeholder();requestAnimationFrame(loop);
+</script>
+</body>
+</html>
